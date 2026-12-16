@@ -1,0 +1,133 @@
+# Builds a pushed tag vX.Y.Z or vX.Y.Z-PRE and publishes its release.
+#
+# - check: gofmt, go vet and go test, on Linux and macOS.
+# - build: rmate for each platform, in an archive rmate-go-X.Y.Z-<goos>-<goarch>.tar.gz.
+# - release: refuses a tag that is not semver or not on main; creates the release with the archives
+#   and the message of its tag as notes, a prerelease for -PRE, or adds to the release that exists
+#   the archives it does not have, replacing none.
+
+name: build
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # Fails when a Go file is not gofmt clean.
+      - name: Formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            printf 'these files are not gofmt clean:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -count=1 ./...
+
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        platform: [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # Builds rmate for the platform and packs it with the license and the readme.
+      - name: Build
+        id: build
+        env:
+          CGO_ENABLED: "0"
+          PLATFORM: ${{ matrix.platform }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          export GOOS="${PLATFORM%%/*}" GOARCH="${PLATFORM##*/}"
+          archive="rmate-go-${TAG#v}-$GOOS-$GOARCH.tar.gz"
+          mkdir -p "$RUNNER_TEMP/pack" dist
+          go build -trimpath -ldflags "-X main.buildVersion=$TAG" -o "$RUNNER_TEMP/pack/rmate" .
+          cp LICENSE README.md "$RUNNER_TEMP/pack/"
+          tar -czf "dist/$archive" -C "$RUNNER_TEMP/pack" rmate LICENSE README.md
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ steps.build.outputs.archive }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Fails for a tag that is not semver with a leading v.
+      - name: Semver tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          number='(0|[1-9][0-9]*)'
+          identifier='(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)'
+          semver="^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
+          if ! [[ "$TAG" =~ $semver ]]; then
+            echo "'$TAG' is not a semver tag with a leading v" >&2
+            exit 1
+          fi
+      # Fails for a tag whose commit is not on main.
+      - name: Tag on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "'$TAG' is not on main" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      # Creates the release, or adds to the release that exists the archives it does not have.
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" > /dev/null; then
+            prerelease=()
+            if [[ "$TAG" == *-* ]]; then
+              prerelease=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-from-tag "${prerelease[@]}"
+            exit 0
+          fi
+          published="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          for file in dist/*; do
+            if grep -Fxq -- "${file#dist/}" <<< "$published"; then
+              echo "$TAG has ${file#dist/}"
+            else
+              gh release upload "$TAG" "$file"
+            fi
+          done

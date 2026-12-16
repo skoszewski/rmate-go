@@ -1,0 +1,4 @@
+/rmate
+/dist/
+*.test
+__pycache__/
